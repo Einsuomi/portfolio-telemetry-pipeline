@@ -1,0 +1,28 @@
+# Secrets — credentials live in Databricks secret scopes, never here
+.env
+.env.*
+!.env.example
+
+# Anything pulled out of the warehouse. This repo holds code and schema only:
+# no telemetry rows, no chat content, no ip_hash values.
+data/
+scratch/
+*.csv
+*.parquet
+*.ndjson
+
+# Databricks CLI / bundle state
+.databricks/
+build/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
