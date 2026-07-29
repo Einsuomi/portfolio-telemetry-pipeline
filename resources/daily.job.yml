@@ -1,0 +1,16 @@
+# The daily job from docs/design.md §2. Extraction runs here rather than in GitHub
+# Actions or on an external host — one platform, one bundle, secrets in a Databricks
+# scope.
+#
+# Two tasks still to come: extract_kv, then the pipeline update. No trigger until all
+# three exist, so a partial job never runs on a schedule.
+resources:
+  jobs:
+    daily:
+      name: daily
+      tasks:
+        - task_key: extract_supabase
+          notebook_task:
+            notebook_path: ../src/extract_supabase.py
+            base_parameters:
+              catalog: ${var.catalog}

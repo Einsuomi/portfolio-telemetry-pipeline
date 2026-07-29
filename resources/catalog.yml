@@ -1,0 +1,61 @@
+# Every Unity Catalog object the pipeline needs, except the catalog itself.
+#
+# The catalog is deliberately not a bundle resource. Free Edition uses Default Storage,
+# and the Unity Catalog REST API refuses to create a catalog against it — it answers
+# "Please use the UI to create a catalog with Default Storage". SQL has no such
+# restriction and resolves the storage root itself, so the catalog is created once by:
+#
+#   CREATE CATALOG IF NOT EXISTS portfolio_website
+#
+# Declaring it here anyway would be worse than leaving it out: the resource would fail
+# the moment bundle state was lost and it tried to recreate what the API cannot.
+#
+# prevent_destroy guards the objects whose contents cannot be rebuilt. Bronze, silver
+# and gold are omitted from that guard on purpose — they are recomputable from the
+# landing zone by a FULL REFRESH, which is the whole point of landing raw files.
+resources:
+  schemas:
+    landing:
+      catalog_name: ${var.catalog}
+      name: landing
+      comment: Immutable NDJSON landed from Supabase and Upstash. The system of record — read-only to the pipeline.
+      lifecycle:
+        prevent_destroy: true
+
+    metadata:
+      catalog_name: ${var.catalog}
+      name: metadata
+      comment: Extract watermarks, deletion requests, owner traffic config. The only mutable state outside the landing zone.
+      lifecycle:
+        prevent_destroy: true
+
+    bronze:
+      catalog_name: ${var.catalog}
+      name: bronze
+      comment: Auto Loader output — one streaming table per landed source, explicit schema, rescued data preserved.
+
+    silver:
+      catalog_name: ${var.catalog}
+      name: silver
+      comment: Typed, deduplicated, contract-checked rows.
+
+    gold:
+      catalog_name: ${var.catalog}
+      name: gold
+      comment: Sessionized visits, bot classification, daily and content rollups.
+
+  volumes:
+    raw:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.landing.name}
+      name: raw
+      volume_type: MANAGED
+      comment: Landing zone. One subdirectory per source, partitioned by extract date.
+      lifecycle:
+        prevent_destroy: true
+
+  # Values are never committed and never templated — they are put in by hand once with
+  # `databricks secrets put-secret`. The bundle owns the scope, not its contents.
+  secret_scopes:
+    telemetry:
+      name: portfolio-telemetry

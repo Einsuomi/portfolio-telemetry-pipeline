@@ -1,0 +1,16 @@
+# Run-once bootstrap for the tables bundles cannot declare. Idempotent, so re-running
+# after a schema change is safe and never resets the extract position.
+#
+#   databricks bundle run bootstrap
+#
+# No trigger — this is deliberately manual. It is not part of the daily job.
+resources:
+  jobs:
+    bootstrap:
+      name: bootstrap
+      tasks:
+        - task_key: create_metadata_tables
+          notebook_task:
+            notebook_path: ../src/bootstrap.py
+            base_parameters:
+              catalog: ${var.catalog}
