@@ -1,8 +1,8 @@
 # Design: Supabase → Databricks medallion
 
 **Status:** agreed 2026-07-28, revised 2026-07-29 against what was actually built and
-verified. Unity Catalog objects, all three Supabase extracts and bronze exist and have
-run; silver onward does not.
+verified. Unity Catalog objects, all three Supabase extracts, bronze and silver exist and
+have run; gold and the KV extract do not.
 **Source contract:** [`docs/telemetry-gold-schema.md`](https://github.com/Einsuomi/portfolio-website-2026/blob/main/docs/telemetry-gold-schema.md)
 in the site repo. That document owns the source schema and the gold table definitions;
 this one owns how the pipeline gets from one to the other.
@@ -162,12 +162,38 @@ Deliberately *not* chasing exactly-once extraction. The watermark lives in a sma
 `metadata.extract_watermark` Delta table and is committed after a successful write; a run
 that dies in between re-lands overlapping rows on the next attempt.
 
-That duplication is absorbed downstream — silver applies AUTO CDC (`keys=["id"]`,
-`sequence_by="id"`, SCD type 1). Making the extractor simple and the transform idempotent
-is cheaper and more robust than making the extractor perfect.
+That duplication is absorbed downstream — silver applies AUTO CDC, SCD type 1, one flow per
+source. Built 2026-07-29; the key columns are not the same for all three, which is the part
+worth stating rather than assuming:
 
-**Why `id` and not an ingest timestamp.** Both work: re-landed duplicates are
-byte-identical because the source is INSERT-only, so whichever copy AUTO CDC keeps, silver
+| Silver table | `keys` | `sequence_by` | Why |
+|---|---|---|---|
+| `events` | `id` | `struct(id, extract_ts)` | identity bigint, never updated — it identifies a source row exactly |
+| `chat_messages` | `id` | `struct(id, extract_ts)` | same. **Not** `session_id` — that identifies the conversation, not the turn |
+| `chat_sessions` | `session_id` | `struct(started_at, extract_ts)` | text PK, no identity column |
+
+The `extract_ts` in every sequence is a tie-break, and the tie is guaranteed rather than
+hypothetical: **a re-landed duplicate carries the same key *and* the same sequence value**,
+because it is the same source row observed twice. An earlier version of this table claimed
+an identity `id` made a tie impossible; that confuses "unique per source row" with "unique
+per landed row", and the whole point of §4 is that those differ.
+
+What the tie costs is bounded and easy to overstate. The copies agree on every column the
+source owns, so no analytic number depends on which one wins. They disagree on the four
+provenance columns bronze adds — `extract_ts`, `_source_file`, `_source_file_ts`,
+`_ingest_ts` — so an arbitrary winner means "which file did this row come from" can answer
+differently after a `FULL REFRESH`. Ordering by the observing run makes it the most recent
+landing, deterministically. Confirmed empirically at the same time: **AUTO CDC does not
+error on a tie** — the first silver update ran over bronze data that already contained the
+50-`id` overlap.
+
+Making the extractor simple and the transform idempotent is cheaper and more robust than
+making the extractor perfect. SCD type 1 rather than 2 everywhere: a beacon and a chat turn
+are immutable facts, so there is no history to keep, and the only "update" that ever
+arrives is a re-landing of a row already held.
+
+**Why `id` and not an ingest timestamp.** Both work: re-landed duplicates agree on every
+column the source owns, because it is INSERT-only, so whichever copy AUTO CDC keeps, silver
 is the same. But `current_timestamp()` is fixed per micro-batch, so its value depends on
 which file lands in which batch — safe here, yet it forces a reader to reason about batch
 scheduling to see that. `id` is `bigint generated always as identity` and never updated,
@@ -175,6 +201,12 @@ so it is monotonic, unique and identical on every replay. Bronze still carries a
 `_ingest_ts` column because "when did this row enter the lake" is useful for debugging;
 it just isn't what silver sequences on. `chat_sessions` has no identity column and
 sequences on `started_at` instead.
+
+`extract_ts` is not an exception to this rule, which is worth being explicit about since it
+now appears in all three sequences. It is the *run* that produced the file — a stable
+property of the landed path, identical on every replay — where `current_timestamp()` is
+fixed per micro-batch and therefore depends on which file landed in which batch. The
+objection above is to a value that changes between replays, not to observation time as such.
 
 **A watermark is not exact against out-of-order commits.** Both watermark columns are
 stamped when a transaction *starts* — `now()` for `started_at`, and an identity value,
@@ -247,7 +279,7 @@ not control.
 | Layer | Object | Why |
 |---|---|---|
 | bronze | streaming table (Auto Loader) | append-only, checkpointed, exactly-once file discovery |
-| silver rows — typed, `env='prod'`, owner-tagged, path parsed, `channel` resolved | streaming table + AUTO CDC | 1:1 with source rows |
+| silver rows — typed, production-only, owner-tagged, path parsed, `channel` resolved | streaming table + AUTO CDC | 1:1 with source rows |
 | view rollup (dwell max per `view_id`) | **materialized view** | a dwell beacon arrives in a later batch than its page_view — a stateful join in streaming, trivial in a recompute |
 | silver KV counters — one row per `(metric, day)` | streaming table + AUTO CDC | every run re-observes the same keys, so the newest observation wins |
 | gold visits / bot class / daily / content | **materialized view** | sessionization is `lag` + cumulative sum over a 30-minute gap; burst detection is a window over all history |
@@ -381,6 +413,13 @@ One rule covers new columns, renames *and* type flips. Plus a few value expectat
 semantic drift that no schema mode can see — `event_type` and `env` enums, `scroll_pct`
 between 0 and 100.
 
+Those value checks only *warn*, which makes them worth nothing unless the counts can be read,
+and they cannot be read from the CLI: `databricks pipelines list-pipeline-events` strips the
+`details` field from every event, so `data_quality.expectations` is simply absent. The
+pipeline therefore publishes its event log to `metadata.pipeline_events`, where a violated
+expectation is a `SELECT` rather than a tab in the UI (discovered and fixed 2026-07-29). A
+check nobody can query is decoration.
+
 **Rejected: `cloudFiles.schemaEvolutionMode = failOnNewColumns`.** It buys exactly one
 case over the default (a new column) and that case is the one the source contract calls
 normal — "every column is nullable and additive"; migration `0005` added seven at once.
@@ -437,6 +476,21 @@ and the deletion survives every `FULL REFRESH`. `subject_type` is generic (`sess
 or `ip_hash`) because it is genuinely unknown which identifier a request will arrive
 with — `session_id` is per-visit and visible to the user, `ip_hash` is stable across
 visits but salted server-side and therefore unknowable to the person asking.
+
+Two things the anti-join does not do on its own, both learned while building it
+(2026-07-29):
+
+- **Erasure takes effect on a `FULL REFRESH` of silver, not on the next run.** A streaming
+  AUTO CDC target only rewrites rows whose key arrives again, so a request recorded after a
+  row was written leaves that row in place. The refresh is the operational step erasure
+  needs — cheap, repeatable, and it never touches the landed bytes, which is the property
+  the previous paragraph is about. The same is true of `owner_traffic`: a newly seeded hash
+  re-tags history on the next *full* refresh, not the next update.
+- **An `ip_hash`-keyed request has to be resolved to `session_id`s through bronze.** Silver
+  cannot do it: by the time the messages are filtered, `silver.chat_sessions` has already
+  dropped the row that holds the mapping, so the session would be erased and its turns
+  would survive it. `bronze.chat_sessions` still has the pair, which is the whole point of a
+  layer that lands faithfully.
 
 ### `chat_messages` is the one source that cannot use `select=*`
 
@@ -573,7 +627,12 @@ task-level detail and current position.
    that is immutable by policy and `prevent_destroy` by configuration would mean living
    with it forever or hand-deleting from a guarded volume. Results above under *Verified
    2026-07-29*.
-5. Silver for events (+ expectations), then the view rollup. **Next.**
+5. ~~**Silver**~~ — done 2026-07-29. All three sources plus the dwell rollup, not events
+   alone: AUTO CDC keyed per source (§4), erasure anti-joined (§7), and the production filter
+   written as an expectation so the dev-traffic drop count is observable. `edition: ADVANCED`
+   was not needed — CDC requires serverless, which `medallion` already is. Every count
+   reconciles: 2024 landed rows → 1678 dropped as non-production → 346 passing → 246 after
+   AUTO CDC collapsed exactly the 100 duplicates the extract's overlap created.
 6. Gold: sessionization → bot classification → daily/content.
 7. ~~Chat extracts~~ — **done 2026-07-29, ahead of this order.** `chat_sessions` and
    `chat_messages` were added to the extract alongside `events`. Nothing was ever blocked:
