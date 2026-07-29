@@ -1,0 +1,37 @@
+# The one pipeline: bronze -> silver -> gold, publishing into three schemas.
+#
+# Free Edition allows one active pipeline per type, which sounded like it would force
+# every layer into a single flat schema. It does not — verified 2026-07-29, the default
+# publishing mode accepts fully-qualified dataset names, so each transformation file names
+# its own `catalog.schema.table` and the medallion layout survives. `schema` below is only
+# the fallback for a dataset that forgets to.
+resources:
+  pipelines:
+    # Not `telemetry` — the secret scope already owns that key, and the direct deployment
+    # engine requires resource keys to be unique across types, not just within one.
+    medallion:
+      name: medallion
+      catalog: ${var.catalog}
+      schema: bronze
+      serverless: true
+
+      # TRIGGERED, never continuous (design.md §5). A streaming table is a processing
+      # model, not a schedule: the pipeline wakes, consumes what is new, and shuts the
+      # compute down. `continuous: true` would keep serverless compute alive all day for
+      # ~40 rows, and auto-restart failures forever.
+      continuous: false
+
+      # root_path makes src/pipeline importable, which is what lets transformations do
+      # `from utilities.schemas import ...`. The libraries glob is narrower on purpose:
+      # only transformations/ is evaluated as pipeline source, so utilities/ stays an
+      # importable module and explorations/ is never picked up at all.
+      root_path: ../src/pipeline
+      libraries:
+        - glob:
+            include: ../src/pipeline/transformations/**
+
+      # Read by the transformations as spark.conf.get("catalog"). The `catalog:` field
+      # above sets the UC default for publishing; this makes the same name available to
+      # the code that builds volume paths and fully-qualified table names.
+      configuration:
+        catalog: ${var.catalog}
