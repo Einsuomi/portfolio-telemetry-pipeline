@@ -16,21 +16,70 @@ Worth stating plainly, because it makes the hard parts of this problem disappear
 
 - `public.events` and `public.chat_messages` have `bigint generated always as identity`
   primary keys and are **INSERT-only by RLS** — no updates, no client deletes. An `id`
-  watermark is therefore *exact*, not approximate. No CDC, no logical replication, no
-  Lakeflow Connect connector needed.
-- `public.chat_sessions` has a text primary key and no identity column. Watermark on
-  `started_at` with a one-hour lookback, dedupe on `session_id` downstream.
-- The KV counters (Upstash) are not in Postgres at all. Separate REST extract, 60-day
-  TTL, so any run inside that window catches every daily key.
+  watermark is therefore exact *against mutation*: nothing ever changes behind the
+  cursor, so no CDC, no logical replication and no Lakeflow Connect connector is needed.
+  It is **not** exact against out-of-order commits — see §4.
+- `public.chat_sessions` has a text primary key and no identity column, so it watermarks
+  on `started_at` with a one-hour lookback and dedupes on `session_id` downstream. It is
+  no less immutable than the other two — `0002_chat.sql` grants `anon` INSERT only and
+  states the session row is written once, with turn count and duration derived from
+  `chat_messages` at read time. The lookback is about commit visibility, not mutation.
+- The KV counters (Upstash) are not in Postgres at all, and have no watermark of any
+  kind. See below.
 - Volume is ~40 production rows a day. This architecture is deliberately over-sized;
   see §7.
+
+### The KV counters
+
+Three daily keys, incremented by the site's own rate and budget limiter
+(`src/lib/chatbot/limits.ts`) and read here as a side effect:
+
+| Key | Meaning |
+|---|---|
+| `chat:budget:<day>` | every chat request, incremented *before* the opt-out branch, so it is blind to the toggle |
+| `chat:unlogged:<day>:error` | the model call or provider failed |
+| `chat:unlogged:<day>:blocked` | an abuse control refused it |
+
+`chat:budget` is a real ceiling — it degrades the chat to "unavailable" once exceeded.
+The 60-day TTL exists *for this pipeline*, which `limits.ts` says outright, and it is why
+no cron is needed on the KV side.
+
+**Every run takes a full snapshot; there is no incremental position to remember.** The
+TTL guarantees that any run inside the window sees every key that still exists, and
+unlike a Postgres row a counter's *value* keeps changing throughout its day. The extract
+is not looking for new rows, it is re-observing the same keys. That is why the landing
+zone matters more here than anywhere else in the pipeline: Postgres rows might one day be
+purged, but KV keys genuinely self-destruct on a timer, and the landed snapshots are the
+only durable history that will ever exist. The contract makes the point painfully — an
+opt-out signal was proven to work but "the KV counter expired after 26 hours, so that
+signal could never become a trend."
+
+**Scan an allowlist of prefixes — `chat:budget:*` and `chat:unlogged:*` — never
+`chat:*`.** The same keyspace holds `chat:rl:<ip_hash>`, a 60-second per-visitor
+rate-limit key. It is ephemeral, absent from the contract, and keyed by visitor. A
+wildcard scan would land per-visitor keys in an immutable volume for no analytical
+reason.
+
+What the counters buy is a number that is otherwise unobtainable. When a visitor turns
+"Don't log" on, nothing at all is written to `chat_sessions` or `chat_messages` — no row,
+no marker, no trace, which is the privacy page's promise kept literally. `chat:budget` is
+incremented anyway, so opt-out *volume* falls out of a subtraction while opt-out
+*identity* remains impossible:
+
+```
+optout_estimate = chat_requests_kv − chat_turns_logged − chat_unlogged_error − chat_unlogged_blocked
+```
+
+The two `unlogged` counters exist precisely so that failures and blocks do not silently
+inflate that residual. It stays an *estimate* rather than a count because it is a
+residual across two systems with independent day boundaries.
 
 ## 2. Shape
 
 ```
 Lakeflow job (daily, TRIGGERED — never continuous)
-├── task 1  extract_supabase.py  → /Volumes/portfolio_website/landing/raw/{events,chat_sessions,chat_messages}/extract_dt=YYYY-MM-DD/*.ndjson
-├── task 2  extract_kv.py        → /Volumes/portfolio_website/landing/raw/kv/extract_dt=YYYY-MM-DD/counters.json
+├── task 1  extract_supabase.py  → /Volumes/portfolio_website/landing/raw/{events,chat_sessions,chat_messages}/extract_ts=YYYYMMDDTHHMMSSZ/*.ndjson
+├── task 2  extract_kv.py        → /Volumes/portfolio_website/landing/raw/kv/extract_ts=YYYYMMDDTHHMMSSZ/counters.json
 └── task 3  pipeline update      → bronze → silver → gold
 ```
 
@@ -43,9 +92,21 @@ to all three medallion schemas** — verified 2026-07-29: the default publishing
 accepts fully-qualified dataset names (`@dp.table(name="catalog.schema.table")`), so the
 Free Edition "one active pipeline per type" limit does not force a single flat schema.
 
-`extract_dt` is the extract *run* date — when bytes arrived — not an event timestamp.
-The distinction is what makes a replay reproducible, so the column is named for it rather
-than the ambiguous `dt`.
+`extract_ts` is the extract *run* timestamp — when bytes arrived — not an event
+timestamp. The distinction is what makes a replay reproducible, so the column is named
+for it rather than the ambiguous `dt`.
+
+**One directory per run, not per day.** A date partition also works and was the original
+choice: two runs in the same day land under different filenames and never collide. But
+then the partition value identifies a *day* while the thing a replay replays is a *run*,
+and recovering which run a row came from means regex-parsing `_metadata.file_path`. One
+directory per run makes the partition value *be* the run identity. At one run a day the
+extra directories cost nothing, and a daily rollup derives its date with `to_date`.
+
+The format is `YYYYMMDDTHHMMSSZ` — compact and colon-free, because `:` does not belong in
+a path. It sorts lexicographically in chronological order. Spark cannot cast that form to
+a `TIMESTAMP`, so bronze declares it `STRING` and silver does the `to_timestamp`, which
+is where typing belongs anyway (§6: bronze lands faithfully, silver judges).
 
 ## 3. Why land files instead of reading Postgres directly
 
@@ -85,7 +146,7 @@ ever did matter, gzip the NDJSON — Auto Loader reads it transparently.
 ### How a file becomes visible
 
 The extract writes to a staging directory at the volume root, then moves the finished
-file into `raw/<source>/extract_dt=…/`. It never writes directly into a path Auto Loader
+file into `raw/<source>/extract_ts=…/`. It never writes directly into a path Auto Loader
 reads.
 
 A write that dies half way would otherwise leave a truncated file in a zone that is
@@ -114,6 +175,65 @@ so it is monotonic, unique and identical on every replay. Bronze still carries a
 it just isn't what silver sequences on. `chat_sessions` has no identity column and
 sequences on `started_at` instead.
 
+**A watermark is not exact against out-of-order commits.** Both watermark columns are
+stamped when a transaction *starts* — `now()` for `started_at`, and an identity value,
+which Postgres allocates at INSERT outside transaction control. Visibility happens at
+*commit*. Two overlapping inserts can therefore commit in the opposite order to their
+watermark values:
+
+> A opens a transaction and takes `started_at = 09:04:59.8` (or `id = 100`), then stalls
+> on a cold function or a pool wait. B opens at `09:05:00.1` (`id = 101`) and commits
+> immediately. The extract runs in between: it sees B, not A, and advances the watermark
+> to B. A commits a moment later — already *behind* the cursor. A strict `>` never
+> returns it again.
+
+The row was not late in time. It was late in *visibility*, and it arrived already behind
+a cursor that had moved past it.
+
+`chat_sessions` handles this with the one-hour lookback — an hour covers the worst-case
+transaction duration plus clock skew, against a single INSERT that takes milliseconds,
+and the only cost of that margin is duplicate rows. `events` and `chat_messages` do not
+handle it. An earlier draft of this document called their `id` watermark simply "exact",
+which conflated immunity from mutation with immunity from this.
+
+The exposure is small enough to state rather than fear: it needs two overlapping inserts
+*and* the extract firing in the millisecond gap between their commits, against ~40 rows a
+day and one run a day. **Applied to `events` on 2026-07-29** as `?id=gt.<watermark − 50>`
+— the same at-least-once-plus-idempotent-silver bargain this section opens with. The unit
+follows the watermark column: 50 *ids* for an identity bigint, one *hour* for
+`chat_sessions` because it watermarks on a timestamp.
+
+| Source | Overlap | State |
+|---|---|---|
+| `events` | 50 ids | in code |
+| `chat_messages` | same pattern when built | not built — §9 step 8 |
+| `chat_sessions` | one hour on `started_at` | designed, not built |
+
+`chat_messages` has the identical race — same identity sequence, same allocate-at-INSERT
+semantics — but far less exposure, because it takes concurrent inserts to trigger and
+chat volume is a handful of conversations a week. Overlap size should track insert
+*rate*: 50 ids is roughly a day of `events` traffic and several months of chat. It is
+kept the same anyway, because the cost is 50 duplicate rows per run either way — the time
+span differs, the row count does not — and tuning per source to save nothing is the
+incremental cleverness §8 warns against.
+
+It is not quite free, and the cost is operational rather than correctness. Once a
+watermark exists the overlap returns rows on **every** run, so:
+
+- a file lands every run, even on a day with no traffic — harmless (silver dedupes,
+  ~50 rows is nothing), but the landing zone now has one file per run rather than one
+  per run-with-data;
+- "how many rows came back" stops meaning "was there anything new". The extract therefore
+  reports both, and the phase-2 condition task gates on `new_rows`, not `landed_rows`.
+  Gating on `landed_rows` would never skip anything.
+
+Skipping a pipeline update is safe even when the file contains a genuinely late row: an
+un-ingested file is not a lost file, and Auto Loader picks it up on the next update.
+
+The honest alternative was to skip the fix entirely and document the race — at this
+volume it would very likely never fire. It was taken because the cost above is bounded
+and visible, whereas the failure it prevents is silent and permanent.
+
 **Paging runs until an empty page**, rather than stopping on the first short page.
 PostgREST caps a response at the server's `db-max-rows`; if that cap is below the
 requested page size, a short-page break would end the loop after one page and advance the
@@ -128,7 +248,16 @@ not control.
 | bronze | streaming table (Auto Loader) | append-only, checkpointed, exactly-once file discovery |
 | silver rows — typed, `env='prod'`, owner-tagged, path parsed, `channel` resolved | streaming table + AUTO CDC | 1:1 with source rows |
 | view rollup (dwell max per `view_id`) | **materialized view** | a dwell beacon arrives in a later batch than its page_view — a stateful join in streaming, trivial in a recompute |
+| silver KV counters — one row per `(metric, day)` | streaming table + AUTO CDC | every run re-observes the same keys, so the newest observation wins |
 | gold visits / bot class / daily / content | **materialized view** | sessionization is `lag` + cumulative sum over a 30-minute gap; burst detection is a window over all history |
+
+The KV row is the one place `extract_ts` carries correctness rather than context.
+Everywhere else it is a partition column recording when bytes arrived; here the *same*
+key reappears in every snapshot with a *different* value, and the only thing ordering
+those observations is when we took them — so silver keys on `(metric, day)` and
+sequences on `extract_ts`. Today's key is still climbing and is superseded tomorrow; a
+past day's key is already final. A day with no chat has no key at all, so absence means
+zero and the daily rollup left-joins off a date spine rather than expecting a row.
 
 **The rule that decides each row of that table: incremental is correct when a row's
 answer never changes after it is written; recompute is required when a later row can
@@ -161,10 +290,35 @@ Immutability lives in the landing zone; gold is the current best interpretation 
 Bronze reads with an **explicitly provided schema** (DDL string mirroring §3 of the
 contract) plus `cloudFiles.rescuedDataColumn`. Not inference, not `schemaHints`.
 
-`extract_dt` is declared in that schema as a `DATE` and named in
+`extract_ts` is declared in that schema as a `STRING` and named in
 `cloudFiles.partitionColumns`, rather than left to Hive-partition inference. Bronze also
 carries `_metadata.file_path`, which is what lets a suspect row be traced back to the
 file it landed in.
+
+### Verified 2026-07-29 — how Auto Loader treats a path column
+
+`explorations/partition_check.py`, throwaway fixtures in a scratch path. The fixture rows
+deliberately carried no partition field in the body, so any value appearing in the output
+could only have come from the directory name.
+
+- **Declared in the schema and named in `cloudFiles.partitionColumns`** → the column
+  populates from the path and `_rescued_data` stays null.
+- **Present in the path but absent from the schema** → **ignored.** It does not appear in
+  the output and it does not land in `_rescued_data`.
+
+The second result is the one that mattered. Had an undeclared path column been rescued,
+`no_rescued_fields` would have been red on every row from the first run and the drift
+alarm this whole design rests on would have been worthless. It is not — but the flip side
+is that an undeclared partition column vanishes *silently* rather than failing, so bronze
+must declare every one it wants.
+
+This is also where Auto Loader differs from the batch reader. `spark.read.parquet()` does
+Hive partition discovery for free; Auto Loader with an explicit schema surfaces only what
+was declared. That convenience comes from inference, which §6 gives up on purpose.
+
+Not tested: whether `cloudFiles.partitionColumns` is load-bearing or whether declaring
+the column in the schema is sufficient on its own. Both are set, so it does not matter
+here — noted so nobody reads more into the check than it measured.
 
 Rescue is **per field**: a column arriving in an unexpected shape lands in
 `_rescued_data` and nulls itself, while the rest of the row lands normally. No row is
@@ -255,16 +409,51 @@ The cost is that drift detection weakens for that one table, asymmetrically:
   landed. The failure flips from loud-and-replayable to silent-and-unrecoverable.
 
 Additions are also the case the contract calls normal ("every column is nullable and
-additive"). So the projection needs a substitute for the check it loses: state the rule
-in the contract as *"every column of `chat_messages` except `content`"*, and preferably
-add a mechanical check — PostgREST serves an OpenAPI description at `/rest/v1/` listing
-every table's columns, so the extract can compare that column set against a known list
-and fail on drift without ever requesting the text. Verify the response shape in a
-notebook before relying on it.
+additive"), so the projection needs a substitute for the check it loses.
 
-### Two contract defects to fix in the site repo
+**PostgREST has no "everything except X" syntax.** `?select=` takes an explicit list or
+`*`; there is no exclusion operator. But the rule — *every column of `chat_messages`
+except `content`* — can still be made executable rather than documentary, because
+PostgREST describes every table's columns in the OpenAPI document at `/rest/v1/`. That
+costs one request and never touches a message:
 
-Both block the chat extract; neither blocks `events`.
+```
+columns(chat_messages) from OpenAPI  −  {content}  →  the select list
+```
+
+The extract therefore holds a known column set, subtracts the excluded ones to build the
+projection, and compares the live set against the known one before fetching anything.
+
+**It fails on an unknown column rather than auto-including it.** Auto-include would make
+additions land automatically, which sounds strictly better and is not: a new column may
+be content under another name — a system prompt, a raw response, a feedback box — and the
+landing zone is precisely where that mistake would persist. Failing closed costs one
+bounded gap; auto-including costs rule 4. `content` is kept *in* the known set rather than
+simply omitted, so the guard can tell "a column we know and refuse" from "a column we have
+never seen".
+
+The residual risk is honest but small: the guard makes drift **loud**, not recoverable —
+a column added between two runs is still absent from the file landed in between. It is
+recoverable in practice only because the source rows still exist, which holds exactly as
+long as `purge_old_chat` stays unscheduled. If that cron is ever enabled, this becomes a
+genuine one-way door and the projection must be verified before every run, not after.
+
+### Two contract defects to fix in the site repo — hygiene, not gates
+
+An earlier draft called these blockers for the chat extract. **They are not**, and
+treating them as gates was wrong twice over: it held up work that had no dependency on
+them, and it pointed attention at a document when the real safeguard is mechanical.
+
+- Defect 2 blocks nothing at all — this section already decided rule 4 wins over contract
+  §5. The decision is *made*; fixing the contract stops a future reader building the wrong
+  thing.
+- Defect 1 does not make the column list unknowable. Migrations `0002`/`0003` are the
+  executable truth and the contract is a transcription of them. What protects
+  `chat_messages` is the OpenAPI check above, not the prose.
+
+What the contract genuinely buys is a *shared, versioned agreement* between two repos, so
+that a column change is a deliberate act on both sides instead of a surprise. Worth
+fixing. Not worth waiting for.
 
 1. **§3 of the contract does not document the chat tables at all.** It covers
    `public.events` and the KV counters only, so "the contract owns the column list" is
@@ -336,8 +525,18 @@ task-level detail and current position.
    from a guarded volume.
 5. Silver for events (+ expectations), then the view rollup.
 6. Gold: sessionization → bot classification → daily/content.
-7. Chat and KV extracts. Blocked on the two contract defects in §7.
-8. AI/BI dashboard, then a screenshot back onto the site's project page.
+7. ~~Chat extracts~~ — **done 2026-07-29, ahead of this order.** `chat_sessions` and
+   `chat_messages` were added to the extract alongside `events`. Nothing was ever blocked:
+   see §7, *hygiene, not gates*. The step survives only as a record that the original
+   sequencing was wrong.
+8. **KV extract.** Counters are documented in contract §3; independent of everything above.
+9. AI/BI dashboard, then a screenshot back onto the site's project page.
 
-The daily job stays **manually triggered** until step 7 lands — a partial job should never
-run on a schedule.
+The daily job stays **manually triggered** until the KV task exists — a partial job should
+never run on a schedule.
+
+A note on this list, since it has now been revised twice. Step 7 originally read "chat and
+KV extracts, blocked on the two contract defects" — four things lumped into one gate, and
+**none** of the four turned out to be blocked. The lesson is not that the doc was careless;
+it is that a coarse "blocked" label hides which specific thing is actually stuck, and the
+answer to "why is this blocked" should always name a mechanism, not a document.

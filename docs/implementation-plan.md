@@ -24,7 +24,12 @@ re-argue any of them.
   "no position, full load", which is the intended cold-start state.
 - Jobs `bootstrap` and `daily` exist. `daily` has one task and **no schedule**.
 
-**Written but never run:** `src/extract_supabase.py` (events only).
+- Phase 0 run and answered — Auto Loader partition-column behaviour verified, bronze
+  design unchanged. See below and `design.md` §6.
+
+**Written but never run:** `src/extract_supabase.py` (events only). Landing layout
+switched from `extract_dt=` to `extract_ts=` on 2026-07-29, which is free only because
+nothing has landed yet.
 
 **Not started:** everything from bronze onward.
 
@@ -37,43 +42,65 @@ re-argue any of them.
 | Managed volumes are writable from serverless | 2026-07-28 |
 | One pipeline can publish to multiple schemas (default publishing mode, fully-qualified dataset names) | 2026-07-29 |
 | `rescuedDataColumn` is supported for Parquet as well as JSON — format choice is not constrained by it | 2026-07-29 |
+| A path column declared in the schema *and* in `cloudFiles.partitionColumns` populates from the directory name; nothing is rescued | 2026-07-29 |
+| A path column **absent** from an explicit schema is ignored — not rescued, and not surfaced. Silent, not loud | 2026-07-29 |
+
+## Decisions taken during implementation
+
+| Decision | Where it landed | Status |
+|---|---|---|
+| Partition the landing zone on `extract_ts` (one directory per run, `YYYYMMDDTHHMMSSZ`) instead of `extract_dt`. Rationale in `design.md` §2. | This repo | Applied 2026-07-29 |
+| Re-fetch a 50-`id` overlap so an out-of-order commit cannot slip behind the cursor. Rationale in `design.md` §4. | This repo only — the PostgREST query in `src/extract_supabase.py`. The site owns the *schema*; how the pipeline reads it is not the site's concern. | Applied 2026-07-29 |
+| Extract all three Supabase sources in one task, not `events` alone. The two contract defects turned out to gate nothing — `design.md` §7, *hygiene, not gates*. | This repo | Applied 2026-07-29 |
+| `chat_messages` projection is **computed** (known columns − excluded) and guarded by a PostgREST OpenAPI column check that **fails on an unknown column** rather than auto-including it. PostgREST has no "except" syntax, so this is how the rule becomes executable. | This repo | Applied 2026-07-29 |
+
+Only the two **contract defects** in `design.md` §7 belong in the *site* repo, and neither
+gates anything here. Everything else in this project is changed here.
+
+**Unverified assumption, first run will tell:** the OpenAPI response shape at `/rest/v1/`.
+The check accepts both Swagger 2.0 (`definitions`) and OpenAPI 3
+(`components.schemas`) and fails loudly if it can read neither, which is the correct
+failure for this table — but it has never been run. If it fails, `chat_messages` is
+skipped and `events` and `chat_sessions` still land.
 
 ---
 
-## Phase 0 — verify partition-column behaviour
+## Phase 0 — verify partition-column behaviour ✅ done 2026-07-29
 
-**Why first:** if a Hive partition column absent from an explicit schema lands in
-`_rescued_data`, silver's `no_rescued_fields` expectation goes red on every row, and the
-bronze design changes. Cheap to check, expensive to discover later.
+**Why it was first:** if a Hive partition column absent from an explicit schema landed in
+`_rescued_data`, silver's `no_rescued_fields` expectation would go red on every row and
+the bronze design would have had to change.
 
-`src/pipeline/explorations/partition_check.py`, throwaway:
+Ran `src/pipeline/explorations/partition_check.py` — throwaway fixtures in a scratch
+volume path, no Supabase call, no real data. Result in `design.md` §6 under *Verified
+2026-07-29*. Both answers came back the way the design assumed: declared columns populate
+from the path, undeclared ones are ignored rather than rescued.
 
-1. Hand-write three tiny NDJSON files into a **scratch** volume path (not
-   `raw/events/`). No Supabase call, no real data.
-2. Read with an explicit schema + `cloudFiles.rescuedDataColumn`, and answer:
-   - does `extract_dt` populate from the path when declared in the schema and named in
-     `cloudFiles.partitionColumns`?
-   - does a path column *absent* from the schema get ignored, or rescued?
-3. Clean up the scratch path.
+**The bronze design stands.** One thing sharpened: an undeclared partition column fails
+*silently* — it simply is not there — so bronze must declare every partition column it
+wants. Not tested: whether `cloudFiles.partitionColumns` is load-bearing on its own. Both
+it and the schema declaration are set, so it does not matter here.
 
-The docs say Auto Loader "does not consider partition columns for schema evolution",
-which implies ignored — but it is not stated outright, and this is the project's rule:
-verify in a notebook rather than design around an assumption.
+The notebook is kept as written, still saying `extract_dt`, because that is what was
+actually executed. It is the record of a test, not live code.
 
-**Independent of every other phase.** Nothing is committed unless the answer changes the
-bronze design.
+## Phase 1 — harden and run the extract (§9 steps 3 and 7)
 
-## Phase 1 — harden and run the extract (§9 step 3)
-
-All in `src/extract_supabase.py`, ~20 lines. Still events-only, still `select=*`.
+All in `src/extract_supabase.py`. Grew past "~20 lines, events-only" once the chat
+sources turned out not to be blocked — it now runs all three, each with its own watermark
+row, landing directory and failure boundary, so one source going red costs the others
+nothing.
 
 1. **Paging** — loop until an empty page; drop `if len(page) < page_size: break`.
    Rationale in `design.md` §4.
 2. **Atomic landing** — write to a staging directory at the volume root, then
-   `dbutils.fs.mv` into `raw/events/extract_dt=…/`. Never write directly into a path Auto
+   `dbutils.fs.mv` into `raw/events/extract_ts=…/`. Never write directly into a path Auto
    Loader reads. Rationale in §3.
-3. **Rename** `dt` → `extract_dt`. Do this before anything lands: the zone is immutable,
-   so renaming afterwards leaves an orphan partition.
+3. **Rename** `dt` → `extract_ts`, one directory per run in `YYYYMMDDTHHMMSSZ` form
+   (decided 2026-07-29, rationale in `design.md` §2). Do this before anything lands: the
+   zone is immutable, so renaming afterwards leaves an orphan partition. The run stamp
+   moves out of the filename and into the directory name, so the file itself is just
+   `events.ndjson`.
 4. **`dbutils.jobs.taskValues.set("landed_rows", n)`** alongside the existing
    `notebook.exit` value. A condition task reads task values, not the exit value — this
    is the input the phase-2 gate will need.
@@ -82,20 +109,26 @@ All in `src/extract_supabase.py`, ~20 lines. Still events-only, still `select=*`
 
 **The verification is the deliverable, not the diff:**
 
-- `bundle deploy` → `bundle run daily`. The first run has no watermark, so this is a
-  **full backfill of all `events` history**, not a 40-row smoke test.
-- Confirm the file exists under `extract_dt=YYYY-MM-DD/` and the watermark advanced.
-- **Run again immediately.** Expect 0 rows and an untouched watermark. This is the
-  idempotency test and it is the one that actually proves §4.
+- `bundle deploy` → `bundle run daily`. No source has a watermark, so this is a **full
+  backfill of all history for all three tables**, not a 40-row smoke test.
+- Confirm `chat_messages` landed **without a `content` field**. `head -c 300` one line of
+  the file. This is the one check that cannot be deferred — rule 4, and the landing zone
+  is immutable.
+- Confirm the file exists under `extract_ts=YYYYMMDDTHHMMSSZ/` and the watermark advanced.
+- **Run again immediately.** Expect `new_rows = 0` and an **untouched watermark**. This
+  is the idempotency test and it is the one that actually proves §4.
+  - Note `landed_rows` will *not* be 0 — the 50-`id` overlap returns the tail of what was
+    just landed, and a second file lands containing it. That is expected, not a bug. The
+    number to watch is `new_rows`, and the proof is that the watermark did not move.
 
-*Commit: harden extract — full paging, atomic landing, extract_dt partition*
+*Commit: harden extract — full paging, atomic landing, extract_ts partition*
 
 ## Phase 2 — bronze (§9 step 4)
 
 | File | Contents |
 |---|---|
-| `src/pipeline/utilities/schemas.py` | Explicit DDL string mirroring contract §3, one constant per source. The `pipeline/README.md` already reserves this spot. |
-| `src/pipeline/transformations/bronze_events.py` | Streaming table: Auto Loader JSON, explicit schema, `rescuedDataColumn`, `cloudFiles.partitionColumns=extract_dt`, plus `_metadata.file_path`, `_metadata.file_modification_time`, `_ingest_ts` |
+| `src/pipeline/utilities/schemas.py` | Explicit DDL string mirroring contract §3, one constant per source — plus `extract_ts STRING` and `_rescued_data STRING`, neither of which is in the contract. The `pipeline/README.md` already reserves this spot. |
+| `src/pipeline/transformations/bronze_events.py` | Streaming table: Auto Loader JSON, explicit schema, `rescuedDataColumn`, `cloudFiles.partitionColumns=extract_ts`, plus `_metadata.file_path`, `_metadata.file_modification_time`, `_ingest_ts`. Do **not** set `cloudFiles.schemaLocation` — inside a pipeline that is managed for you |
 | `resources/pipeline.yml` | New bundle resource — serverless, **triggered** (`continuous: false`), `root_path: ../src/pipeline`, libraries glob `transformations/**`, catalog `${var.catalog}` |
 | `resources/daily.job.yml` | Add the pipeline task with `depends_on: extract_supabase` |
 
@@ -106,7 +139,8 @@ Do **not** set `cloudFiles.schemaEvolutionMode`. With an explicit schema the def
 `_rescued_data` while the rest of the row survives. Use a **scratch path and a throwaway
 table**. Reasons in §9 step 4.
 
-Consider adding the condition task here (`landed_rows > 0` gating the pipeline task) —
+Consider adding the condition task here (`new_rows > 0` gating the pipeline task; **not**
+`landed_rows`, which the overlap makes non-zero on every run) —
 Free Edition's scarce resource is serverless compute budget, and a pipeline update with
 no new files still pays a cold start. Skip it if it complicates the first working
 version; the task value already exists either way.
@@ -117,7 +151,9 @@ version; the task value already exists either way.
 
 `src/pipeline/transformations/silver_events.py`:
 
-- typed casts from the bronze strings
+- typed casts from the bronze strings, including
+  `to_timestamp(extract_ts, "yyyyMMdd'T'HHmmss'Z'")` — the partition value is path-safe,
+  not Spark-castable, so bronze keeps it a string
 - `env = 'prod'` filter
 - `is_owner` from a join to `metadata.owner_traffic` (see **Manual steps** below)
 - `path` parsed into `content_type` + `content_slug`
@@ -139,26 +175,34 @@ cumulative total on each flush, so summing beacons triples the real number.
 
 - **Gold (§9 step 6).** Plan after real silver data exists. Sessionization gaps and bot
   thresholds are tuned against actual rows; planning them blind is guessing.
-- **Chat and KV (§9 step 7).** Blocked on the two contract defects in `design.md` §7 —
-  the chat tables are undocumented in contract §3, and contract §5 asks for transcript
-  content in gold. Fix those in the site repo first. `chat_messages` needs an explicit
-  column projection, not `select=*`.
-- **Dashboard (§9 step 8).**
+- **KV extract (§9 step 8).** `src/extract_kv.py`, a second job task. Full snapshot every
+  run, no `extract_watermark` row, no cron — the 60-day TTL covers it. Scan
+  **`chat:budget:*` and `chat:unlogged:*` only, never `chat:*`** — the same keyspace holds
+  per-visitor `chat:rl:<ip_hash>` rate-limit keys that must not reach the volume. Silver
+  keys on `(metric, day)` and sequences on `extract_ts`.
+- **Dashboard (§9 step 9).**
+
+Chat extracts were §9 step 7 and are **already done** — see *Decisions taken* above. They
+were never blocked; `design.md` §7 now explains why the "blocked" label was wrong.
 
 ---
 
 ## Manual steps Tong owns
 
-Not automatable, and two of them gate later phases.
+Not automatable. Only the first one gates anything.
 
 1. **Seed `metadata.owner_traffic`** — before phase 3 is testable. Open the site from a
    known network, read back the newest row's `ip_hash`, insert one row with a note naming
    the device or network. Repeat per network (home wifi, phone, office) and again
    whenever the ISP rotates the IP. Because the join is in silver, a new row re-tags all
    history on the next refresh. **Never committed** — `CLAUDE.md` rule 3.
-2. **Fix the two contract defects in the site repo** — before phase 5.
-3. **Add the daily schedule** — after step 7, once all three tasks exist. Deliberately
-   manual until then.
+2. **Fix the two contract defects in the site repo** — **not a gate**, do it when
+   convenient. Document the chat tables in contract §3, and replace
+   `first_user_question`/`transcript_md` in §5 with `first_question_topic`. The value is a
+   shared two-repo agreement, not permission to proceed — `design.md` §7 explains why an
+   earlier draft had this backwards.
+3. **Add the daily schedule** — after the KV task exists, so a partial job never runs on a
+   schedule.
 
 ## Working rules for the implementing session
 
