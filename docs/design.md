@@ -1,7 +1,8 @@
 # Design: Supabase → Databricks medallion
 
 **Status:** agreed 2026-07-28, revised 2026-07-29 against what was actually built and
-verified. Unity Catalog objects and the `events` extract exist; bronze onward does not.
+verified. Unity Catalog objects, all three Supabase extracts and bronze exist and have
+run; silver onward does not.
 **Source contract:** [`docs/telemetry-gold-schema.md`](https://github.com/Einsuomi/portfolio-website-2026/blob/main/docs/telemetry-gold-schema.md)
 in the site repo. That document owns the source schema and the gold table definitions;
 this one owns how the pipeline gets from one to the other.
@@ -295,6 +296,32 @@ contract) plus `cloudFiles.rescuedDataColumn`. Not inference, not `schemaHints`.
 carries `_metadata.file_path`, which is what lets a suspect row be traced back to the
 file it landed in.
 
+### Bronze declares real types, not strings
+
+Decided 2026-07-29, correcting an earlier draft of `implementation-plan.md` that had
+silver doing "typed casts from the bronze strings". **`extract_ts` is the only column that
+stays a `STRING`**, and for a specific reason — `YYYYMMDDTHHMMSSZ` is path-safe but not
+Spark-castable (§2). Every other column takes the type contract §3 gives it: `id BIGINT`,
+`ts TIMESTAMP`, `dwell_seconds INT`, `is_webdriver BOOLEAN`.
+
+The exception got over-generalised into a rule, and the rule quietly costs the thing this
+section is for. An all-`STRING` bronze cannot detect a type flip: `dwell_seconds: "abc"`
+parses as a string, rescues nothing, and casts to `NULL` in silver — the site breaks the
+contract, no expectation fires, and the dashboard keeps drawing with a hole in it.
+Declared `INT`, the same value lands in `_rescued_data` and silver goes red the same day.
+"One rule covers new columns, renames *and* type flips" is only true of a typed bronze.
+
+The risk this took on was that `timestamptz` values arrive with microseconds and a
+`+00:00` offset, and if Spark's JSON reader would not parse that shape then every row
+rescues and the alarm is red from the first run — the muted-check failure this section
+warns about below. Settled empirically rather than argued: the first bronze run over the
+already-landed files returned **0 rescued rows across all three sources**, with no null
+timestamps.
+
+This does not weaken "bronze lands faithfully": a declared type is not a judgement about
+whether a row is *wanted*, it is a statement of what the contract said the column was.
+When reality disagrees, the value is preserved in `_rescued_data` rather than dropped.
+
 ### Verified 2026-07-29 — how Auto Loader treats a path column
 
 `explorations/partition_check.py`, throwaway fixtures in a scratch path. The fixture rows
@@ -323,6 +350,26 @@ here — noted so nobody reads more into the check than it measured.
 Rescue is **per field**: a column arriving in an unexpected shape lands in
 `_rescued_data` and nulls itself, while the rest of the row lands normally. No row is
 ever lost to one bad field.
+
+### Verified 2026-07-29 — what `_rescued_data` actually catches
+
+`explorations/rescue_check.py`, four invented rows in a scratch path against a throwaway
+table. One clean row, an `INT` column sent a string, a `BOOLEAN` column sent a string, and
+a row carrying a column the schema has never heard of. All nine assertions passed:
+
+- **Both type flips are rescued** — which is the payoff for typing bronze above, and the
+  one result that would have been impossible to get from an all-`STRING` schema.
+- **The added column is rescued *and its name is preserved* in the payload.** That is what
+  makes the retroactive-schema property of §3 real: the bytes are captured, so declaring
+  the column later and running `FULL REFRESH` reconstructs history rather than leaving it
+  null before the change.
+- **Rescue is per field, confirmed rather than assumed** — every row landed, and the
+  columns that were not malformed were populated on all four, including the three broken
+  ones. One bad field never costs a beacon.
+- **The offending column nulls itself** rather than landing a coerced or garbage value.
+
+Deliberately not run against the real landing zone: it is immutable by policy and
+`prevent_destroy` by configuration, so a corrupt file landed there would be permanent.
 
 Silver then asserts the contract:
 
@@ -516,14 +563,17 @@ task-level detail and current position.
    from serverless with no account verification.
 2. ~~Volume + secret scope + `metadata.extract_watermark`~~ — done, plus
    `deletion_requests` and `owner_traffic`.
-3. `extract_supabase.py` for `events` only — smallest end-to-end slice. **Written, never
-   run.**
-4. Bronze streaming table with the explicit schema; confirm rescue behaves as expected by
-   deliberately landing a malformed file — **in a scratch path against a throwaway table,
-   not the real landing zone.** Deliberately corrupting a zone that is immutable by policy
-   and `prevent_destroy` by configuration means living with it forever or hand-deleting
-   from a guarded volume.
-5. Silver for events (+ expectations), then the view rollup.
+3. ~~`extract_supabase.py`~~ — done 2026-07-29, and for all three sources rather than
+   `events` alone (see step 7). Full history landed; idempotency confirmed by a second run
+   that moved no watermark.
+4. ~~Bronze streaming tables with the explicit schema~~ — done 2026-07-29. One table per
+   source, one shared Auto Loader reader, published to the `bronze` schema by
+   fully-qualified name. Rescue confirmed against a deliberately malformed file **in a
+   scratch path against a throwaway table, not the real landing zone** — corrupting a zone
+   that is immutable by policy and `prevent_destroy` by configuration would mean living
+   with it forever or hand-deleting from a guarded volume. Results above under *Verified
+   2026-07-29*.
+5. Silver for events (+ expectations), then the view rollup. **Next.**
 6. Gold: sessionization → bot classification → daily/content.
 7. ~~Chat extracts~~ — **done 2026-07-29, ahead of this order.** `chat_sessions` and
    `chat_messages` were added to the extract alongside `events`. Nothing was ever blocked:

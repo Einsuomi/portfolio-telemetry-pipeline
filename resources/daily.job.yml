@@ -2,8 +2,8 @@
 # Actions or on an external host — one platform, one bundle, secrets in a Databricks
 # scope.
 #
-# Two tasks still to come: extract_kv, then the pipeline update. No trigger until all
-# three exist, so a partial job never runs on a schedule.
+# One task still to come: extract_kv. No trigger until it exists, so a partial job never
+# runs on a schedule.
 resources:
   jobs:
     daily:
@@ -14,3 +14,14 @@ resources:
             notebook_path: ../src/extract_supabase.py
             base_parameters:
               catalog: ${var.catalog}
+
+        # Ingest whatever just landed. Runs unconditionally for now — the condition task
+        # gating on `new_rows` is worth adding once extract_kv exists and the job's shape
+        # has settled, since the only thing it saves is a cold start on a quiet day.
+        # Skipping is always safe anyway: an un-ingested file is not a lost file, and
+        # Auto Loader picks it up on the next update.
+        - task_key: pipeline
+          depends_on:
+            - task_key: extract_supabase
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.medallion.id}
