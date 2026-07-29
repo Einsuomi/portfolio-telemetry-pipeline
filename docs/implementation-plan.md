@@ -36,7 +36,13 @@ re-argue any of them.
 - Phase 2 run — bronze exists for all three sources and has ingested every landed file.
   **0 rescued rows**, and the rescue behaviour itself is verified. See `design.md` §6.
 
-**Not started:** silver onward, and the KV extract.
+- Phase 3 done 2026-07-29 — silver exists for all three sources plus the dwell rollup, and
+  the numbers reconcile end to end (phase 3). Two defects found by re-reading the code after
+  the first green run are fixed: `channel` was a false `direct` on every dwell row, and every
+  AUTO CDC flow needed an `extract_ts` tie-break. The pipeline now publishes its event log to
+  `metadata.pipeline_events`, without which the expectations are unreadable.
+
+**Not started:** gold, and the KV extract.
 
 ## Verified, so don't re-test
 
@@ -53,6 +59,13 @@ re-argue any of them.
 | `_rescued_data` catches an `INT`→string flip, a `BOOLEAN`→string flip *and* an added column, per field, preserving the rest of the row | 2026-07-29 |
 | A pipeline `libraries` glob fails the update on **any** non-`.py`/`.sql` file it matches — a `.gitkeep` is enough (`UNSUPPORTED_LIBRARY_FILE_TYPE`) | 2026-07-29 |
 | Bundle resource keys must be unique **across** resource types under the direct engine, not just within one | 2026-07-29 |
+| AUTO CDC needs no `edition` setting — CDC requires *serverless* or Pro/Advanced-with-classic, and `medallion` is serverless. `create_auto_cdc_flow` ran with `edition` unset | 2026-07-29 |
+| AUTO CDC does **not** error when two source rows share a key *and* a sequence value. The first silver update ran over bronze data already containing the 50-`id` overlap | 2026-07-29 |
+| One pipeline dataset can *read* another by fully-qualified name and it resolves as a DAG edge, not as an external table — `silver.page_views` planned only after `silver.events` completed | 2026-07-29 |
+| `dp.create_streaming_table` + `create_auto_cdc_flow` accept a fully-qualified target, so AUTO CDC works with the multi-schema layout | 2026-07-29 |
+| `@dp.expect_or_fail` on a `@dp.temporary_view` is accepted, and expectation metrics *are* reported for a temp view. **Not** proven to fire — there were 0 rescued rows, so nothing exercised the failure path | 2026-07-29 |
+| Expectations are evaluated on a dataset's input rows **before** `expect_or_drop` filters the write — `known_env` counted all 2024 rows while `production_traffic` dropped 1678 of them | 2026-07-29 |
+| `databricks pipelines list-pipeline-events` returns no `details` field on any event, so expectation metrics are only reachable via a published `event_log` table (or the UI) | 2026-07-29 |
 
 ## Decisions taken during implementation
 
@@ -65,6 +78,16 @@ re-argue any of them.
 | Bronze declares **real types**, not strings — only `extract_ts` stays `STRING`. An all-string bronze cannot rescue a type flip, which is half of what `design.md` §6 promises. Rationale and evidence in `design.md` §6. | This repo | Applied 2026-07-29 |
 | Bronze covers **all three sources**, not `events` alone. Same reasoning as the extract decision above: the pattern is identical, the files were already landed, and "smallest slice" was written when only `events` existed. | This repo | Applied 2026-07-29 |
 | Bronze tables are `bronze.events` / `bronze.chat_sessions` / `bronze.chat_messages`, not `bronze.bronze_events`. The schema already names the layer; the *file* keeps the `bronze_` prefix because all transformations share one flat folder. | This repo | Applied 2026-07-29 |
+| Silver covers **all three sources plus the dwell rollup**, not events alone as phase 3 was written. Same reasoning as bronze: the pattern is one shape repeated, and half a layer leaves `gold_daily`'s `chat_turns_logged` blocked for nothing. | This repo | Applied 2026-07-29 |
+| **Every** AUTO CDC flow sequences on `struct(<row's own column>, extract_ts)`. A re-landed duplicate carries the same key *and* the same sequence value, so the tie is guaranteed on all three sources, not just `chat_sessions` — the first draft of this row claimed an identity `id` made it impossible, which confused "unique per source row" with "unique per landed row". Harmless for the contract's columns, arbitrary for bronze's provenance columns; the tie-break makes the latter deterministic. `design.md` §4. | This repo | Applied 2026-07-29, corrected same day |
+| `channel` is resolved on `page_view` rows only and left NULL on `page_dwell`. The dwell beacon sends no `referrer` and no `src` (`TrackBeacon.astro`), so resolving it would stamp `direct` — a positive claim that the visit came from nowhere — on roughly half the table. Gold reads channel from `silver.page_views`, where it comes from the view's own row. | This repo | Applied 2026-07-29 |
+| The production filter is an `expect_or_drop` expectation, not a `.where()`. Same rows either way; the difference is that "how many rows were not production" becomes a number in the event log. It also puts `known_env` **before** the drop, which is the only place that check means anything — if the site renamed `prod`, a post-filter expectation could never fire because the rows would already be gone. | This repo | Applied 2026-07-29 |
+| A fifth channel rule, `internal`, for a referrer on the site's own host. Contract §5 has no rule for it, so following the four literally files every homepage→essay click as `referral:tongnie.dev`. Fold into contract §5 when convenient — it is a rule change, not a defect. | This repo now; the *site* contract eventually | Applied 2026-07-29 |
+| The erasure anti-join is spelled as a left outer join plus `IS NULL`. `left_anti` is **not** in Spark's stream-static join support matrix (inner, left outer and left semi are), and this form is the supported, equally stateless equivalent. | This repo | Applied 2026-07-29 |
+| An `ip_hash`-keyed erasure request is resolved to `session_id`s through **bronze**`.chat_sessions`, not silver — in silver the mapping row is already gone, so the session would be erased and its turns would outlive it. `design.md` §7. | This repo | Applied 2026-07-29 |
+| `channel` normalizes `src` through a one-entry alias map (`li` → `linkedin`). Contract §5 rule 1 passes `src` through verbatim, and the site tags its contact-info link `?src=li` (contract §4), so LinkedIn arrived under two channel names depending on the path. The raw tag stays in the `src` column, so the placement detail is not lost. | This repo | Applied 2026-07-29 |
+| The pipeline **publishes its event log** to `metadata.pipeline_events`. `databricks pipelines list-pipeline-events` strips `details` from every event, so `data_quality.expectations` is unreachable from the CLI — and the expectations *are* the drift alarm (`design.md` §6). A check nobody can query is decoration. | This repo | Applied 2026-07-29 |
+| Chat silver is **not** filtered for dev traffic. `chat_sessions` has no `env` column, and unlike events nothing has measured how much local testing is in there, so a warn-level `has_ip_hash` expectation counts it first. Filtering on an unmeasured guess could empty the table; a `FULL REFRESH` applies the filter to all history once there is evidence. | This repo | Deferred 2026-07-29 |
 
 Only the two **contract defects** in `design.md` §7 belong in the *site* repo, and neither
 gates anything here. Everything else in this project is changed here.
@@ -166,44 +189,101 @@ un-ingested file is not a lost file.
 
 *Commit: bronze streaming tables + medallion pipeline resource*
 
-## Phase 3 — silver (§9 step 5) — **next**
+## Phase 3 — silver (§9 step 5) — built and running 2026-07-29, **numbers not yet checked**
 
-`src/pipeline/transformations/silver_events.py`, reading `${catalog}.bronze.events`:
+Four datasets and one shared utility. Every one of them is a streaming table fed by AUTO CDC
+except the rollup, which is a materialized view for the reason `design.md` §5 gives.
 
-- **one** cast, not a wall of them: `to_timestamp(extract_ts, "yyyyMMdd'T'HHmmss'Z'")`.
-  Every other column is already typed — bronze declares real types (decided 2026-07-29,
-  `design.md` §6), and `extract_ts` is the sole exception because the partition value is
-  path-safe rather than Spark-castable. An earlier draft of this line said "typed casts
-  from the bronze strings", which was the mistake that decision corrects.
-- **the `env` filter, which is not simply `env = 'prod'`.** `env` is NULL on all 1843 rows
-  before `id 1854` — the column postdates them — and `NULL = 'prod'` is NULL, so the
-  obvious filter silently drops every one, including 192 genuine production events.
-  `coalesce(env,'prod')` is the wrong fix: it readmits 1651 rows of local dev traffic.
+| File | Contents |
+|---|---|
+| `src/pipeline/utilities/silver.py` | `bronze_stream` (the one cast), `erased_ip_hashes` / `erased_session_ids`, and `without_erased`. Shared for the same reason `landing.py` is: getting one of them subtly wrong in one file would still run and still look healthy. |
+| `transformations/silver_events.py` | The layer's only real enrichment: production filter, `is_owner`, `content_type`/`content_slug`, `channel`. AUTO CDC on `id`. |
+| `transformations/silver_page_views.py` | The dwell rollup, a materialized view. `MAX(dwell_seconds)`, `MAX(scroll_pct)`, furthest `section` per `view_id`, left-joined onto that view's `page_view` row. |
+| `transformations/silver_chat_sessions.py` | AUTO CDC on `session_id`, sequenced by `struct(started_at, extract_ts)`. |
+| `transformations/silver_chat_messages.py` | AUTO CDC on `id` — **not** `session_id`, which identifies the conversation rather than the turn. |
 
-  Use `env = 'prod' OR (env IS NULL AND ip_hash IS NOT NULL)`. That second clause is
-  well-founded rather than a heuristic — measured 2026-07-29, `ip_hash IS NOT NULL` is
-  **exactly** equivalent to `country IS NOT NULL` across all 1843 rows, i.e. it is the set
-  that carried Vercel edge headers, i.e. the set that actually reached production. Dev
-  traffic has neither. Worth a comment in the code saying so, because it reads like a
-  hack and is not one.
-- `is_owner` from a join to `metadata.owner_traffic` (see **Manual steps** below)
-- `path` parsed into `content_type` + `content_slug`
-- `channel` resolved by the four ordered rules in contract §5 — **`src` wins over
-  `referrer`**, and that precedence is load-bearing, not a tie-break
-- anti-join on `metadata.deletion_requests`
-- AUTO CDC, `keys=["id"]`, `sequence_by="id"`, SCD type 1. **Check first** whether Free
-  Edition serverless allows it — the pipeline API documents AUTO CDC as requiring
-  `edition: ADVANCED`, and `edition` is not currently set on `medallion`. If it is refused,
-  that is a real design question (a `MERGE`-free dedupe in silver), not a config tweak.
-- expectations: `no_rescued_fields` fail-hard; `event_type` and `env` enums;
-  `scroll_pct` between 0 and 100
+Decisions that came out of writing it are in *Decisions taken* above; the ones that changed
+`design.md` are the per-source key columns (§4) and what the erasure anti-join does not do
+on its own (§7). Three points from the earlier draft of this section survived unchanged and
+are worth keeping in view:
 
-`src/pipeline/transformations/silver_page_views.py` — the dwell rollup, a materialized
-view. `MAX(dwell_seconds)`, `MAX(scroll_pct)`, furthest `section` per `view_id`, joined
-onto that view's `page_view` row. `MAX` and not `SUM`: the client accumulator re-sends a
-cumulative total on each flush, so summing beacons triples the real number.
+- **One cast, not a wall of them** — `to_timestamp(extract_ts, "yyyyMMdd'T'HHmmss'Z'")`.
+  Every other column already arrives typed, because bronze declares real types.
+- **The production filter is not `env = 'prod'`.** `env` is NULL on all 1843 rows before
+  `id 1854`, and `NULL = 'prod'` is NULL, so the obvious filter silently drops every one —
+  including 192 genuine production events. `coalesce(env,'prod')` is the opposite mistake:
+  it readmits 1651 rows of local dev traffic. The filter is
+  `env = 'prod' OR (env IS NULL AND ip_hash IS NOT NULL)`, and the second clause is measured
+  rather than guessed: `ip_hash IS NOT NULL` is **exactly** equivalent to
+  `country IS NOT NULL` across all 1843 rows, i.e. the set that carried Vercel edge headers.
+  That is "reached the edge", **not** "reached production" — see the preview-traffic finding
+  below, which is the one thing the first run changed about this clause.
+- **`src` wins over `referrer`** in channel resolution, and that precedence is load-bearing:
+  a CV click arrives carrying the referrer of whichever viewer rendered the PDF.
 
-*Two commits, one per dataset.*
+**AUTO CDC needs no `edition` change.** The earlier draft flagged `edition: ADVANCED` as a
+gate to check first. It is not one: CDC requires *serverless* or Pro/Advanced-with-classic,
+and `medallion` is serverless. `edition` stays unset.
+
+**What two updates on 2026-07-29 proved.** Both completed green, and the second processed
+nothing new (no `Completed a streaming update of …` line for any silver flow), which is the
+shape idempotency should have. Structural facts are in *Verified, so don't re-test* above.
+The most useful one is silent: `no_rescued_fields` is `expect_or_fail`, and the update
+completed — so **every row that reached silver had a NULL `_rescued_data`**, across all three
+sources.
+
+**Measured after the `FULL REFRESH` that shipped the two fixes.** No row-level data below —
+counts and cross-checks only, per `CLAUDE.md` rule 2.
+
+| Check | Result |
+|---|---|
+| Deduplication actually happened | `bronze.events` holds **2024 rows / 1924 distinct `id`s**; `chat_messages` **64 / 32** (every turn landed twice); `chat_sessions` **12 / 10**. Silver collapsed all of it. |
+| `silver.events` = its own distinct `id` count | 246 = 246 |
+| Production filter, recomputed independently in SQL | `count(DISTINCT id)` passing the filter in bronze = **246**, exactly `silver.events`. The filter does what the design says, verified without asking the pipeline to confirm itself. |
+| Warn expectations | `unknown_env` 0, `unknown_event_type` 0, `scroll_pct` out of range 0 — all clean. |
+| `channel` NULL on exactly the dwell rows | 0 `page_dwell` rows with a channel; all 215 `page_views` rows have one. |
+| Dwell rollup | 18 of 215 views have dwell. The other 197 are almost all the 193 pre-`env` views, which predate dwell instrumentation entirely. |
+| Chat dev noise (the deferred decision) | **1 of 10** sessions has a NULL `ip_hash`. Not the 89% events had — leave chat unfiltered. |
+
+**Two findings the numbers produced:**
+
+1. **The pre-`env` filter admits Tong's own preview traffic.** 17 of 215 page views carry a
+   `vercel.com` referrer and one a preview-deployment host. Preview deployments get Vercel
+   edge headers exactly like production, so `ip_hash IS NOT NULL` means "reached the edge",
+   not "reached production" — the earlier wording of this section overstated it. Nothing in
+   the row records the host it was sent *to*, so for the pre-`env` era it is unrecoverable.
+   Owner tagging catches the subset whose `ip_hash` is seeded, and gold excludes those.
+2. **`li` and `linkedin` are two channels for LinkedIn.** Contract §5 rule 1 passes `src`
+   through verbatim, and the site tags its contact-info link `?src=li` (contract §4), while a
+   LinkedIn *referrer* maps to `linkedin` under rule 2. Both readings are defensible — they
+   are genuinely different placements — but a dashboard grouping by `channel` will show them
+   as unrelated. Unresolved; see *Open questions*.
+
+**Expectation metrics, once the event log was published** to
+`metadata.pipeline_events` — they are unreachable from `databricks pipelines
+list-pipeline-events`, which strips the `details` field from every event:
+
+| Flow | Expectation | Passed | Failed |
+|---|---|---|---|
+| `silver.events` | `no_rescued_fields`, `known_env`, `known_event_type`, `scroll_pct_in_range` | 2024 each | 0 each |
+| `silver.events` | `production_traffic` | 346 | 1678 |
+| `silver.chat_sessions` | `no_rescued_fields`, `known_provider` | 12 | 0 |
+| `silver.chat_sessions` | `has_ip_hash` | 11 | 1 |
+| `silver.chat_messages` | `no_rescued_fields`, `known_role`, `token_counts_not_negative` | 64 | 0 |
+
+**Two things fall out of that table, and both settle open questions.**
+
+1. **Expectations are evaluated before `expect_or_drop` filters.** `known_env` reports 2024
+   passed — every row in bronze, not the 346 that survived the production filter. That was
+   the assumption behind putting the enum checks *beside* the drop rather than after it, and
+   it is the only arrangement in which they can catch the site renaming `prod`. Confirmed
+   rather than assumed.
+2. **The AUTO CDC collapse is exactly the duplicate count.** 346 rows passed the filter and
+   `silver.events` holds 246, a difference of **100** — precisely the 100 duplicate rows in
+   bronze (2024 − 1924), which all happen to fall in the production set. Every number in this
+   phase reconciles: 2024 = 346 + 1678, and 346 = 246 distinct + 100 re-landed copies.
+
+*One commit per dataset, plus one for the shared utility and the docs.*
 
 ## Phase 4+ — sketch only
 
@@ -227,8 +307,9 @@ Not automatable. Only the first one gates anything.
 
 1. **Seed `metadata.owner_traffic`** — ✅ first row added 2026-07-29. Repeat per network
    (home wifi, phone, office) and again whenever the ISP rotates the IP. Because the join
-   is in silver, a new row re-tags all history on the next refresh. **Never committed** —
-   `CLAUDE.md` rule 3.
+   is in silver, a new row re-tags all history on the next **`FULL REFRESH`** — not on the
+   next update, because an AUTO CDC target only rewrites rows whose key arrives again
+   (`design.md` §7). **Never committed** — `CLAUDE.md` rule 3.
 
    Insert it **by prefix match from bronze**, never by pasting the hash. The value then
    exists only in the two places it should — the source rows and this table — and never in

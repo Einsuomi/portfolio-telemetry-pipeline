@@ -35,3 +35,16 @@ resources:
       # the code that builds volume paths and fully-qualified table names.
       configuration:
         catalog: ${var.catalog}
+
+      # Publish the event log as a table instead of leaving it inside the pipeline.
+      #
+      # Not optional housekeeping: the expectations in silver are the drift alarm this whole
+      # design rests on (design.md §6), and `databricks pipelines list-pipeline-events`
+      # strips the `details` field from every event — so `data_quality.expectations` is
+      # unreachable from the CLI and the warn-level counts can only be eyeballed in the UI.
+      # A check nobody can query is decoration. In `metadata` because it is operational
+      # state about the pipeline, not a medallion layer.
+      event_log:
+        catalog: ${var.catalog}
+        schema: metadata
+        name: pipeline_events
