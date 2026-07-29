@@ -1,0 +1,35 @@
+# Databricks Asset Bundle for the tongnie.dev telemetry pipeline.
+#
+# Everything the pipeline needs is declared here — catalog, schemas, volume, secret
+# scope, pipeline and job. There is no manual creation step except the two things that
+# must never live in a public repo: secret values, and the owner ip_hash row.
+bundle:
+  name: portfolio-telemetry
+  uuid: 21450f11-fc83-4622-a153-a24e1342de5b
+  # Catalog resources only exist under the direct deployment engine, and Terraform is
+  # being deprecated in favour of it during 2026. It is the default from CLI 1.3.0, but
+  # pinned here so an older CLI fails loudly instead of silently using Terraform.
+  engine: direct
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog holding every layer of the pipeline.
+    default: portfolio_website
+
+targets:
+  # One target, deliberately. Free Edition allows one workspace, one metastore and one
+  # active pipeline per type, so a dev/prod split cannot be built even if we wanted it.
+  # Isolation lives at the code level (feature branch -> PR); the landing zone is
+  # immutable, so the cost of a bad deploy is one FULL REFRESH. See docs/design.md §8.
+  #
+  # The workspace URL is not committed — it comes from the local CLI profile, so the
+  # repo stays free of anything workspace-specific.
+  prod:
+    mode: production
+    default: true
+    workspace:
+      profile: prod
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
