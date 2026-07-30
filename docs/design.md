@@ -1,8 +1,10 @@
 # Design: Supabase → Databricks medallion
 
-**Status:** agreed 2026-07-28, revised 2026-07-29 against what was actually built and
-verified. Unity Catalog objects, all three Supabase extracts, bronze and silver exist and
-have run; gold and the KV extract do not.
+**Status:** agreed 2026-07-28, revised 2026-07-29 and 2026-07-30 against what was actually
+built and verified. Unity Catalog objects, all three Supabase extracts, bronze, silver, the
+KV extract and all five gold tables exist and have run. One caveat carried deliberately: the
+Upstash keyspace is **currently empty**, so the KV path has landed zero rows — correctly, but
+its scan-finds-keys behaviour is therefore unproven. See §9 step 6.
 **Source contract:** [`docs/telemetry-gold-schema.md`](https://github.com/Einsuomi/portfolio-website-2026/blob/main/docs/telemetry-gold-schema.md)
 in the site repo. That document owns the source schema and the gold table definitions;
 this one owns how the pipeline gets from one to the other.
@@ -80,12 +82,26 @@ residual across two systems with independent day boundaries.
 ```
 Lakeflow job (daily, TRIGGERED — never continuous)
 ├── task 1  extract_supabase.py  → /Volumes/portfolio_website/landing/raw/{events,chat_sessions,chat_messages}/extract_ts=YYYYMMDDTHHMMSSZ/*.ndjson
-├── task 2  extract_kv.py        → /Volumes/portfolio_website/landing/raw/kv/extract_ts=YYYYMMDDTHHMMSSZ/counters.json
-└── task 3  pipeline update      → bronze → silver → gold
+├── task 2  extract_kv.py        → /Volumes/portfolio_website/landing/raw/kv/extract_ts=YYYYMMDDTHHMMSSZ/kv.ndjson
+└── task 3  pipeline update      → bronze → silver → gold   (depends on 1 and 2, run_if ALL_DONE)
 ```
 
 Extraction runs as a task inside the same job — not GitHub Actions, not an external
 host. One platform, one bundle, secrets in a Databricks scope.
+
+The two extracts run **in parallel and the pipeline waits for both to finish, not to
+succeed**. They share no watermark, no secret and no source, so serialising them would buy
+nothing; and a failure in one must not strand the other's files, because gold recomputes in
+full and an un-ingested file is not a lost file. The worst case of running anyway is a day
+of NULL counters that the next successful run repairs — the worst case of blocking is that
+an Upstash outage also stops the events history from being ingested.
+
+**The pipeline pins `spark.sql.session.timeZone` to UTC.** `to_date` on a timestamp renders
+it in the session timezone, and the site builds its KV counter keys from
+`new Date().toISOString()`, which is UTC by construction. `gold.daily` joins those keys
+against `to_date(events.ts)`, so a non-UTC session would shift one side of that join by a
+day and quietly misalign every row — including `optout_estimate`, which is a subtraction
+across the two. Pinned rather than inherited, because the failure is silent.
 
 Catalog `portfolio_website`; schemas `landing`, `metadata`, `bronze`, `silver`, `gold`;
 one volume `raw` under `landing` with a subdirectory per source. **One pipeline publishes
@@ -318,6 +334,79 @@ threshold changes last month's visit count. That is the definition improving
 retroactively, not a data error, and it is what keeps the whole series comparable.
 Immutability lives in the landing zone; gold is the current best interpretation of it.
 
+*Identities* are the exception, and they are held to a stricter rule than the numbers.
+`visit_id` is `sha2(session_key ‖ visit_start_ts)`, not a generated id: gold recomputes in
+full on every update and `gold.conversations.linked_visit_id` points at it, so a generated
+id would renumber every visit on every refresh and silently break that reference. Same
+input, same id, every time.
+
+### Sessionization has no identity to group by when `ip_hash` is NULL
+
+Written out because the obvious `PARTITION BY ip_hash` is wrong in a way that produces a
+plausible-looking answer rather than an error.
+
+`ip_hash` is null whenever the site could not hash the client IP — either no
+`x-forwarded-for` header (`astro dev` on localhost, which silver already filters out) **or**
+`IP_HASH_SALT` unset in the deployed environment (`api/track.ts` line 199). The second case
+produces a genuine production visit with no identity, and grouping on a bare NULL would put
+every such stranger in one partition and let the 30-minute rule chain them into a single
+enormous fake visit.
+
+The key is therefore `coalesce(ip_hash, 'anon:' || id)`, which makes each hash-less view its
+own single-view visit. Over-counting visits is a much better failure than fusing strangers,
+and "we cannot group these" is the truthful answer. `never seen again` is likewise forced
+false for a null hash: a visitor who cannot be identified cannot be claimed never to have
+returned.
+
+Not observed in the history so far — before `id 1854`, a null `ip_hash` correlates 100% with
+a null `country`, i.e. all of it is the localhost case. The one `coalesce` is kept anyway
+because it costs a line and the alternative failure is silent.
+
+### Bot classification: two changes to contract §5, and a definition it never gave
+
+The contract lists five ordered rules, first match wins. Making them executable needed
+three decisions, all of them in `gold_visits.py`.
+
+**1. The order is not flat.** Rules 1–3 fire on evidence that is *present* — a crawler
+token, a webdriver flag, a cluster of hits within seconds. Rules 4–5 both turn on whether a
+dwell beacon *exists*. But `dwell_seconds`, `view_id`, `bot_name` and `is_webdriver` were
+all added by site migration `0005`, so **every beacon before it has no dwell row by
+construction**, not because nobody read the page. Applied flat, rule 4 would file the entire
+pre-`0005` history — 193 of 215 production page views — as `suspected`, a positive claim the
+data cannot support. So an era guard sits *between* the two groups:
+
+```
+declared → headless → burst → [no post-0005 signal? → unclassifiable] → suspected → human_likely → unknown
+```
+
+Burst still works on old rows, because it needs only `ts`, `ip_hash` and `path`. The era
+test is "did any view in this visit carry a column `0005` introduced", not a hardcoded
+`id < 1854` — the same fact, expressed as the mechanism rather than as a number copied out
+of the data.
+
+**2. The five rules have no fallback.** A visit with two views, a referrer and no dwell
+matches none of them. `unknown` is the honest sixth class, and keeping it distinct from
+`suspected` is the point: one says "no signal either way", the other says "this looks like a
+crawler".
+
+**3. `bot_score` is named in the contract but never defined.** It is **the count of
+bot-ward signals that fired, 0–4** — not a probability. There is no labelled data to fit
+weights against, and a weighted 0–100 score would dress a guess as a measurement (§8).
+`bot_reasons[]` carries the actual evidence, and lists *every* signal that fired rather than
+only the one that won the class, because "declared crawler that also arrived in a burst"
+says more than the class alone.
+
+**The burst window is 30 seconds and ≥3 distinct hashes.** Contract §5 says "within seconds
+of one another" without a number; the traffic review that produced the rule recorded 6 IPs
+across FR/DE/PL in 13 seconds and 5 CN mobile IPs in 22 seconds, so 30 is the smallest round
+window containing both observed events rather than a number picked for feeling right.
+
+A class is a judgement **as of now**. `suspected` means "never seen again", which is only
+decidable in hindsight — a visit from this morning genuinely cannot be assessed. Nothing
+special is done about that: gold recomputes in full, so a visitor who returns tomorrow
+reclassifies both visits tomorrow. Self-correction is what the materialized view buys, and
+it is the same property that makes gold numbers non-immutable above.
+
 ## 6. Schema and drift detection
 
 Bronze reads with an **explicitly provided schema** (DDL string mirroring §3 of the
@@ -406,7 +495,7 @@ Deliberately not run against the real landing zone: it is immutable by policy an
 Silver then asserts the contract:
 
 ```python
-@dlt.expect_or_fail("no_rescued_fields", "_rescued_data IS NULL")
+@dp.expect_or_fail("no_rescued_fields", "_rescued_data IS NULL")
 ```
 
 One rule covers new columns, renames *and* type flips. Plus a few value expectations for
@@ -566,6 +655,18 @@ fixing. Not worth waiting for.
    wins — but leave the contract as written and whoever builds gold will build to it and
    land transcripts.
 
+   **Built 2026-07-30 without them**, so the risk in that last sentence is now historical
+   rather than live: `gold.conversations` has `session_id`, turns, tokens and
+   `linked_visit_id`, and the file says in its own docstring why the two columns are
+   absent. The contract still needs correcting so a *future* reader does not re-add them.
+
+   `cost_usd` is missing from that table too, for a duller reason: nothing in the lake knows
+   what a token costs. Doing it properly means a `metadata.model_pricing` table keyed by
+   `(provider, model, effective_from)`, so a price change re-applies to history instead of
+   silently restating it — the same "a table, not a constant" pattern `owner_traffic` uses.
+   Deferred until the number is interesting; `tokens_in` and `tokens_out` are published, so
+   it is a multiplication away.
+
 ### Derived labels — the reconciliation, not yet
 
 Reversible: `purge_old_chat()` is defined in `0002_chat.sql` but its `cron.schedule` call
@@ -633,16 +734,40 @@ task-level detail and current position.
    was not needed — CDC requires serverless, which `medallion` already is. Every count
    reconciles: 2024 landed rows → 1678 dropped as non-production → 346 passing → 246 after
    AUTO CDC collapsed exactly the 100 duplicates the extract's overlap created.
-6. Gold: sessionization → bot classification → daily/content.
+6. ~~**KV extract**~~ — **built and run 2026-07-30, moved ahead of gold.** Counters are
+   documented in contract §3 and independent of everything above. It moved because 4 of
+   `gold_daily`'s 12 columns are KV-derived, and the alternative was publishing a table whose
+   chat columns were permanently NULL — which on a dashboard reads as "zero chat requests", a
+   false claim rather than a missing one.
+
+   **It landed zero rows, and that is the correct answer.** Probed directly on 2026-07-30:
+   `PING` returns PONG, `DBSIZE` returns 1, and `SCAN MATCH *` returns an empty set with a
+   terminal cursor — i.e. the one key Redis still counts is expired-pending-eviction and
+   there are **no live keys at all**. The reason is in contract §1: the counters originally
+   carried a 26-hour TTL, and the 60-day TTL that makes this pipeline possible shipped
+   *after* the most recent conversation (2026-07-28). Nothing written under the old TTL
+   survives, and no chat has happened since.
+
+   **The honest gap:** an empty keyspace cannot prove that the scan *finds* a key when one
+   exists. `landed_rows = 0` is therefore consistent with both "working correctly" and "a
+   pattern that matches nothing", and the first real chat request is what will separate them.
+   The loop shape itself is the part most likely to be wrong — Redis applies `MATCH` after
+   fetching a batch, so a keyspace dominated by `chat:rl:*` returns empty batches with a live
+   cursor, which is why the loop terminates on the cursor rather than on an empty batch.
+   Do **not** settle this by writing a probe key: the landing zone is immutable, so a test
+   counter caught by a run in between would be permanent.
 7. ~~Chat extracts~~ — **done 2026-07-29, ahead of this order.** `chat_sessions` and
    `chat_messages` were added to the extract alongside `events`. Nothing was ever blocked:
    see §7, *hygiene, not gates*. The step survives only as a record that the original
    sequencing was wrong.
-8. **KV extract.** Counters are documented in contract §3; independent of everything above.
+8. **Gold** — sessionization → bot classification → conversations → daily/content. Built
+   2026-07-30; five materialized views, `gold.page_views` owning sessionization alone so
+   `gold.visits` has only to aggregate it.
 9. AI/BI dashboard, then a screenshot back onto the site's project page.
 
-The daily job stays **manually triggered** until the KV task exists — a partial job should
-never run on a schedule.
+The daily job stayed **manually triggered** until the KV task existed — a partial job should
+never run on a schedule. All three tasks exist as of 2026-07-30, so a schedule is now safe
+to add.
 
 A note on this list, since it has now been revised twice. Step 7 originally read "chat and
 KV extracts, blocked on the two contract defects" — four things lumped into one gate, and
