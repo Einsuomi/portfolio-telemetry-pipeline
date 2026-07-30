@@ -2,12 +2,47 @@
 # Actions or on an external host — one platform, one bundle, secrets in a Databricks
 # scope.
 #
-# One task still to come: extract_kv. No trigger until it exists, so a partial job never
-# runs on a schedule.
+# All three tasks now exist, so the job is complete and a schedule becomes safe to add —
+# see docs/implementation-plan.md, *Manual steps Tong owns*.
 resources:
   jobs:
     daily:
       name: daily
+
+      # 02:00 UTC, every day.
+      #
+      # **Scheduled in UTC, not in Europe/Helsinki**, so the whole system has exactly one
+      # timezone. Every date in this pipeline is already a UTC date — the site keys its KV
+      # counters off `new Date().toISOString()` and the pipeline pins
+      # `spark.sql.session.timeZone` to match (resources/pipeline.yml) — and scheduling in a
+      # DST-observing zone would slide the run relative to that boundary twice a year for no
+      # benefit. Nobody is watching a 4am job, so a stable *local* hour buys nothing.
+      #
+      # Why 02:00 and not just after midnight: a KV counter for a given day stops moving at
+      # 00:00 UTC, so any run after that captures it final. Two hours of margin lets a
+      # request in flight at 23:59:59 commit, covers the out-of-order commit race §4
+      # describes, and keeps the job off the top-of-hour rush on shared serverless.
+      #
+      # There is no urgency in the choice, and that is worth knowing before anyone re-tunes
+      # it: the KV extract takes a *full snapshot* of every live key on every run, so a day's
+      # final value is re-read correctly whether the job fires at 02:00 or at noon. The hour
+      # affects only how soon yesterday appears in gold, never whether it is right.
+      schedule:
+        quartz_cron_expression: "0 0 2 * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+
+      # A manually-triggered job fails in front of you; a scheduled one fails at 04:00 into
+      # an empty room. The silver expectations are the drift alarm this whole design rests
+      # on (design.md §6), and an alarm nobody hears is decoration — the same argument that
+      # put the event log in `metadata.pipeline_events`.
+      #
+      # on_failure only. A success email every morning would be noise, and noise is how a
+      # failure email stops being read.
+      email_notifications:
+        on_failure:
+          - ethan.nie2020@gmail.com
+
       tasks:
         - task_key: extract_supabase
           notebook_task:
@@ -15,13 +50,30 @@ resources:
             base_parameters:
               catalog: ${var.catalog}
 
-        # Ingest whatever just landed. Runs unconditionally for now — the condition task
-        # gating on `new_rows` is worth adding once extract_kv exists and the job's shape
-        # has settled, since the only thing it saves is a cold start on a quiet day.
-        # Skipping is always safe anyway: an un-ingested file is not a lost file, and
-        # Auto Loader picks it up on the next update.
+        # No depends_on: the two extracts share nothing — different source, different
+        # secrets, no watermark in common — so running them in parallel costs nothing and
+        # a failure in one leaves the other's landing intact. Free Edition allows 5
+        # concurrent tasks; this uses 2.
+        - task_key: extract_kv
+          notebook_task:
+            notebook_path: ../src/extract_kv.py
+            base_parameters:
+              catalog: ${var.catalog}
+
+        # Ingest whatever just landed. Waits for both extracts to *finish*, not to
+        # succeed — `run_if: ALL_DONE`.
+        #
+        # A failed extract must not strand the other one's files. The two sources have no
+        # dependency on each other, gold recomputes in full on every update, and an
+        # un-ingested file is not a lost file. So the worst case of running anyway is that
+        # gold.daily shows NULL counters for a day and corrects itself on the next
+        # successful run; the worst case of blocking is that a KV outage also stops the
+        # events history from being ingested, for nothing. Same failure-isolation
+        # reasoning extract_supabase.py applies across its three sources.
         - task_key: pipeline
           depends_on:
             - task_key: extract_supabase
+            - task_key: extract_kv
+          run_if: ALL_DONE
           pipeline_task:
             pipeline_id: ${resources.pipelines.medallion.id}

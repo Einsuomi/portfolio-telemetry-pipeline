@@ -19,6 +19,25 @@ variables:
     description: Unity Catalog catalog holding every layer of the pipeline.
     default: portfolio_website
 
+  # Resolved by NAME at deploy time rather than hardcoded, for the same reason the
+  # workspace URL is not committed: an opaque workspace id says nothing useful in a public
+  # repo and goes stale the moment the warehouse is recreated. Free Edition allows exactly
+  # one warehouse, and this is its default name.
+  warehouse:
+    description: SQL warehouse the daily digest alert runs on.
+    lookup:
+      warehouse: Serverless Starter Warehouse
+
+  # An alert can only notify a **workspace user** or a notification destination, and the
+  # inbox this pipeline reports to is not the account the workspace was created with. So the
+  # address lives in a workspace notification destination and the repo names only the
+  # destination. Created by hand — bundles have no resource type for it (implementation-plan
+  # .md, *Manual steps Tong owns*).
+  digest_inbox:
+    description: Notification destination the daily digest is emailed to.
+    lookup:
+      notification_destination: tong-personal-email
+
 targets:
   # One target, deliberately. Free Edition allows one workspace, one metastore and one
   # active pipeline per type, so a dev/prod split cannot be built even if we wanted it.

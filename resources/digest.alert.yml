@@ -1,0 +1,139 @@
+# The morning digest: yesterday's numbers, emailed after the pipeline has refreshed gold.
+#
+# **This is an alert used as a scheduled report, and the trick is worth naming so nobody
+# "fixes" it later.** Databricks has no send-me-a-query-result primitive; it has alerts,
+# which email when a condition is met. So the condition is made trivially true — `COUNT` of
+# the rows returned is always ≥ 1 — and the payload rides along in the notification body via
+# `{{QUERY_RESULT_TABLE}}`, which renders the full result as an HTML table. The alert never
+# means "something is wrong"; it means "here is yesterday".
+#
+# `retrigger_seconds: 1` is what makes it a *daily* report rather than a one-off. An alert
+# normally notifies on the OK -> TRIGGERED transition only, so a permanently-true condition
+# would email once and then stay silent forever. 1 second is documented as the value that
+# lets it notify on every evaluation where the condition holds.
+#
+# **The condition must not use an `aggregation`, and that is the whole reason this file
+# works.** The first version set `aggregation: COUNT` on the source column to force the
+# condition true. Databricks applies that aggregation to the query *before* rendering the
+# notification, so `{{QUERY_RESULT_TABLE}}` emitted a single cell — `count(metric)`, the
+# number 15, an artifact of the trick and not data — and the actual report never left the
+# workspace. `IS_NOT_NULL` on the un-aggregated first row is true just as reliably and
+# leaves the result set intact. The alert firing and the email being *useful* are two
+# different things to verify.
+#
+# The alternative was a job task sending mail itself, which needs an SMTP or provider
+# credential this repo does not have and should not acquire for one email a day.
+resources:
+  alerts:
+    daily_digest:
+      display_name: daily-digest
+      warehouse_id: ${var.warehouse}
+
+      # 02:30 UTC — half an hour after the `daily` job starts, by which point the pipeline
+      # has refreshed gold. Deliberately not chained to the job: a report that fails to
+      # arrive is a nuisance, while a report that arrives with a stale number is misleading,
+      # and the date column in the body makes staleness self-evident either way.
+      schedule:
+        quartz_cron_schedule: "0 30 2 * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+
+      # Aggregates only, per CLAUDE.md rule 2 — counts, a median, one content slug and a
+      # channel split. No ip_hash, no session_id, no per-country rows, and above all no
+      # message content: this leaves the workspace and lands in an inbox, so it is held to
+      # the same rule as a committed doc.
+      #
+      # `ord` exists only to make UNION ALL deterministic and is dropped by the outer SELECT,
+      # so it never reaches the email. Every value is cast to STRING because one column has
+      # to hold a date, counts and "not measured" alike — the price of the vertical shape,
+      # which reads far better in an inbox than 16 columns across.
+      query_text: |
+        WITH day AS (SELECT current_date() - INTERVAL 1 DAY AS d),
+        w AS (
+          SELECT coalesce(sum(views), 0) AS views_7d, coalesce(sum(human_visits), 0) AS human_7d
+          FROM portfolio_website.gold.daily
+          WHERE date BETWEEN current_date() - INTERVAL 7 DAY AND current_date() - INTERVAL 1 DAY
+        ),
+        v AS (
+          SELECT count(*) AS all_visits,
+                 count_if(bot_class = 'human_likely' AND NOT is_owner) AS human_visits,
+                 count(DISTINCT country) AS countries
+          FROM portfolio_website.gold.visits
+          WHERE to_date(start_ts) = current_date() - INTERVAL 1 DAY
+        ),
+        c AS (
+          SELECT count(*) AS sessions, count_if(turns >= 1) AS asked
+          FROM portfolio_website.gold.conversations
+          WHERE to_date(started_ts) = current_date() - INTERVAL 1 DAY
+        ),
+        fixed AS (
+          SELECT stack(15,
+             1, 'date',                     cast(day.d AS string),
+             2, 'page views',               cast(coalesce(t.views, 0) AS string),
+             3, 'page views (prev 7d)',     cast(w.views_7d AS string),
+             4, 'visits',                   cast(v.all_visits AS string),
+             5, 'human visits (not you)',   cast(v.human_visits AS string),
+             6, 'human visits (prev 7d)',   cast(w.human_7d AS string),
+             7, 'countries',                cast(v.countries AS string),
+             8, 'median dwell (s)',         coalesce(cast(t.median_dwell_seconds AS string), 'none recorded'),
+             9, 'top content',              coalesce(t.top_content, '-'),
+            10, 'declared crawler hits',    cast(coalesce(t.declared_crawler_hits, 0) AS string),
+            11, 'LLM crawler hits',         cast(coalesce(t.llm_crawler_hits, 0) AS string),
+            12, 'chat sessions',            cast(c.sessions AS string),
+            13, 'chat sessions that asked', cast(c.asked AS string),
+            14, 'chat turns logged',        cast(coalesce(t.chat_turns_logged, 0) AS string),
+            15, 'opt-outs (estimate)',      coalesce(cast(t.optout_estimate AS string), 'not measured')
+          ) AS (ord, metric, value)
+          FROM day
+          -- LEFT JOIN, so the digest still arrives on a day gold.daily has no row for.
+          -- It should always have one now that the spine runs to today, but a silent
+          -- missing email is a bad way to discover that assumption broke.
+          LEFT JOIN portfolio_website.gold.daily t ON t.date = day.d
+          CROSS JOIN w CROSS JOIN v CROSS JOIN c
+        ),
+        -- One row per channel, so the whole point of the `?src=` tagging is visible daily:
+        -- "arrived via cv" is the number that says an application actually produced a visit.
+        -- A variable number of rows, which is why the fixed block above needed `ord` at all.
+        channels AS (
+          SELECT 20 AS ord,
+                 concat('arrived via ', coalesce(channel, 'unknown')) AS metric,
+                 cast(count(*) AS string) AS value
+          FROM portfolio_website.gold.visits
+          WHERE to_date(start_ts) = current_date() - INTERVAL 1 DAY AND NOT is_owner
+          GROUP BY coalesce(channel, 'unknown')
+        )
+        SELECT metric, value
+        FROM (SELECT * FROM fixed UNION ALL SELECT * FROM channels)
+        ORDER BY ord, metric
+
+      evaluation:
+        # **No `aggregation`.** See the header — setting one collapses the result to a single
+        # cell before the notification renders, which silently guts the report. Un-aggregated,
+        # the source is the first row's `metric`, which is the literal string 'date' and is
+        # therefore never null. A condition that is always true, costing nothing.
+        source:
+          name: metric
+        comparison_operator: IS_NOT_NULL
+        # Cannot happen while `stack` emits a fixed 15 rows, but if the query ever breaks in
+        # a way that returns nothing, OK means "no email" rather than a confusing empty one.
+        empty_result_state: OK
+        notification:
+          notify_on_ok: false
+          retrigger_seconds: 1
+          # A destination, not a `user_email`. An alert can only notify an address that
+          # belongs to a **workspace user**, and this inbox is not the account the workspace
+          # was created with — `user_email` fails deploy with
+          # "Failed to get user id for email". The destination holds the address; the repo
+          # holds only its name. See databricks.yml.
+          subscriptions:
+            - destination_id: ${var.digest_inbox}
+
+      custom_summary: "tongnie.dev — yesterday"
+      custom_description: |
+        Yesterday on tongnie.dev:
+
+        {{QUERY_RESULT_TABLE}}
+
+        Numbers are recomputed from scratch every run, so they can change retroactively as
+        the bot heuristics are tuned — see docs/design.md §5. "not measured" is not zero:
+        it means no Upstash counter existed for that day.
