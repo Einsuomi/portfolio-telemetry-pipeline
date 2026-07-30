@@ -61,6 +61,28 @@ CHAT_SESSIONS_SCHEMA = """
   _rescued_data STRING
 """
 
+# Upstash KV counters — contract §3. Not a table at all: three families of daily keys,
+# INCRemented by the site's own budget and abuse limiter (`limits.ts`) and read here as a
+# side effect.
+#
+# **`value` is STRING, and that is not the exception `extract_ts` is.** Redis has exactly
+# one value type, so a counter arrives as the JSON string `"37"`; declaring BIGINT would
+# assert a type the protocol cannot express, and every row would rescue on the first run —
+# the permanently-red alarm design.md §6 warns gets muted. The type judgement therefore
+# moves to silver, which casts and carries a `numeric_value` expectation. Nothing is lost
+# by that: unlike a Postgres column there is no upstream type to flip.
+#
+# The key itself lands whole rather than pre-split into (metric, day). Parsing it is a
+# judgement about what the key *means*, which is silver's job — and it is what lets a new
+# counter family (say `chat:unlogged:<day>:timeout`) land today and become analysable later
+# by a FULL REFRESH, instead of being dropped by an extract that did not recognise it.
+KV_COUNTERS_SCHEMA = """
+  key STRING,
+  value STRING,
+  extract_ts STRING,
+  _rescued_data STRING
+"""
+
 # public.chat_messages — migrations 0002/0003, same caveat as above.
 #
 # `content` is deliberately absent, and absent is not the same as excluded: the extract

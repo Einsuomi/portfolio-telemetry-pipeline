@@ -36,6 +36,18 @@ resources:
       configuration:
         catalog: ${var.catalog}
 
+        # Every date in this pipeline is a UTC date, pinned rather than inherited.
+        #
+        # `to_date` on a TIMESTAMP renders it in the session timezone, so the same instant
+        # becomes a different day depending on where the compute happens to think it is.
+        # That is not cosmetic here: the site builds its KV counter keys from
+        # `new Date().toISOString()` (limits.ts), which is UTC by construction, and
+        # gold.daily joins those keys against `to_date(events.ts)`. Left to a default, a
+        # non-UTC session would shift the events side by a day and silently misalign every
+        # row of the join — including `optout_estimate`, which is a subtraction across the
+        # two.
+        spark.sql.session.timeZone: UTC
+
       # Publish the event log as a table instead of leaving it inside the pipeline.
       #
       # Not optional housekeeping: the expectations in silver are the drift alarm this whole
