@@ -340,6 +340,11 @@ full on every update and `gold.conversations.linked_visit_id` points at it, so a
 id would renumber every visit on every refresh and silently break that reference. Same
 input, same id, every time.
 
+This section decides how gold refreshes. What gold is *shaped* like — five denormalized
+materialized views rather than a star schema or a vault — is argued separately in
+[`gold-modeling-decision.md`](gold-modeling-decision.md), which also names what would
+reverse each call.
+
 ### Sessionization has no identity to group by when `ip_hash` is NULL
 
 Written out because the obvious `PARTITION BY ip_hash` is wrong in a way that produces a
