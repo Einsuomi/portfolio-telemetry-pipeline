@@ -5,7 +5,9 @@ A medallion lakehouse over the real production telemetry of
 Auto Loader bronze → silver → gold, orchestrated as a Databricks Lakeflow job and
 deployed as an asset bundle.
 
-Status: **design agreed, not yet built.**
+Status: **built and running.** The daily job lands, refines and publishes on a 02:00 UTC
+schedule with a morning digest and failure alerting; bronze, silver and all five gold
+tables are live and reconciled. Outstanding: the AI/BI dashboard (`design.md` §9 step 9).
 
 ## Why it exists
 
@@ -44,10 +46,22 @@ instead of quietly producing a wrong dashboard.
    seeded in the workspace, never committed. It is a salted hash of a real IP, and an
    IPv4 address has little enough entropy to be worth keeping out of a public diff.
 
-## Layout (planned)
+## Layout
 
 ```
 src/          extract tasks (Supabase PostgREST → Volume) + pipeline definitions
 resources/    Lakeflow job + pipeline YAML
+docs/         design, implementation log, modeling decision
 databricks.yml
 ```
+
+## Design documents
+
+- [`docs/design.md`](docs/design.md) — the architecture and the reasoning behind each
+  choice: why files instead of a direct read, at-least-once extract against idempotent
+  silver, streaming tables against materialized views, drift detection, chat-content policy.
+- [`docs/gold-modeling-decision.md`](docs/gold-modeling-decision.md) — why the serving
+  layer is denormalized rather than a star schema or a Data Vault, and the conditions that
+  would reverse each call.
+- [`docs/implementation-plan.md`](docs/implementation-plan.md) — phase-by-phase build log
+  and current position.
