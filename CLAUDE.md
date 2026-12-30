@@ -51,8 +51,8 @@ silently to a drift you noticed; find out what changed on the site side first.
 ## Git
 
 Follows Tong's global rules: feature branch → PR, Tong merges, never push `main`, no
-force-push or destructive actions, and **never stage or commit unless explicitly asked**
-— Tong runs `git add` and `git commit` himself. Small, clear commits as checkpoints.
+force-push or destructive actions. Commit finished work locally on the feature branch
+without asking. **Ask Tong before every push.** Small, clear commits as checkpoints.
 
 ## Working style
 
